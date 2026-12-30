@@ -3,6 +3,7 @@ package watcher_test
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -178,5 +179,127 @@ def emit_metric(val: str) -> str:
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for watcher graceful shutdown")
+	}
+}
+
+// closeQuietly closes w in a goroutine bounded by d so a stuck/deadlocked watcher
+// can never block the test goroutine on shutdown (review #5).
+func closeQuietly(t *testing.T, closable interface{ Close() error }, d time.Duration) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { _ = closable.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(d):
+		t.Logf("watcher Close exceeded %s; continuing without waiting", d)
+	}
+}
+
+// TestFileWatcherRenameBurstCoalescesToOne performs a real Remove/Create/Remove/
+// Create/Write burst on a single path, waits for the debounce to settle WITHOUT
+// cancelling on the first report, and asserts EXACTLY ONE report with
+// Action==ChangeModified and that the engine graph still reflects pkg/app.py (review #6).
+// Shutdown is bounded so a stuck watcher cannot block the test (review #5).
+func TestFileWatcherRenameBurstCoalescesToOne(t *testing.T) {
+	root := createIncrementalRepoFixture(t)
+	appRel := filepath.FromSlash("pkg/app.py")
+	appAbs := filepath.Join(root, appRel)
+
+	cfg := config.DefaultConfig()
+	cfg.Workers = 2
+	cfg.DebounceMs = 50
+
+	eng, err := watcher.NewIncrementalEngine(context.Background(), root, cfg, pipeline.IndexOptions{})
+	if err != nil {
+		t.Fatalf("NewIncrementalEngine: %v", err)
+	}
+
+	var mu sync.Mutex
+	var reports []watcher.UpdateReport
+
+	fw, err := watcher.NewFileWatcher(eng, cfg, watcher.WatchOptions{
+		Debounce: 50 * time.Millisecond,
+		Writer:   io.Discard,
+		OnUpdate: func(r watcher.UpdateReport) {
+			mu.Lock()
+			reports = append(reports, r)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		_ = eng.Close()
+		t.Fatalf("NewFileWatcher: %v", err)
+	}
+	// Bounded shutdown: a stuck/deadlocked watcher must not block the test (review #5).
+	defer closeQuietly(t, fw, 2*time.Second)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = fw.Start(ctx) }()
+
+	// Wait until the watcher is actually watching, then let startup reports settle.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if fw.WatchedDirCount() > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if fw.WatchedDirCount() == 0 {
+		t.Fatalf("watcher never started watching (WatchedDirCount=0)")
+	}
+	time.Sleep(200 * time.Millisecond)
+	mu.Lock()
+	reports = nil
+	mu.Unlock()
+
+	// Real burst on the same path only: Remove/Create/Remove/Create/Write.
+	// Final state exists (v3) so the coalesced report must be a Modify, not Delete.
+	_ = os.Remove(appAbs)
+	_ = os.WriteFile(appAbs, []byte("v1\n"), 0o600)
+	_ = os.Remove(appAbs)
+	_ = os.WriteFile(appAbs, []byte("v2\n"), 0o600)
+	_ = os.WriteFile(appAbs, []byte("v3\n"), 0o600) // final modify
+
+	// Wait for at least one report, then extra settle time so a late 2nd report
+	// would be visible BEFORE we assert (do not cancel on the first report).
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		mu.Lock()
+		n := len(reports)
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond)
+
+	mu.Lock()
+	got := append([]watcher.UpdateReport(nil), reports...)
+	mu.Unlock()
+	cancel()
+
+	if len(got) != 1 {
+		t.Fatalf("coalesced burst produced %d reports, want exactly 1: %+v", len(got), got)
+	}
+	if got[0].Action != watcher.ChangeModified {
+		t.Errorf("report action = %q, want %q (final state exists -> modify, not delete)", got[0].Action, watcher.ChangeModified)
+	}
+	if !strings.HasSuffix(got[0].File, appRel) {
+		t.Errorf("report file = %q, want suffix %q", got[0].File, appRel)
+	}
+
+	// Verify the engine graph still contains pkg/app.py (file exists and was re-indexed).
+	g := eng.Graph()
+	present := false
+	for _, n := range g.AllNodes() {
+		if strings.HasSuffix(n.File, appRel) {
+			present = true
+			break
+		}
+	}
+	if !present {
+		t.Errorf("engine graph lost pkg/app.py after coalesced burst (file should exist with v3 content)")
 	}
 }

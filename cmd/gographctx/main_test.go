@@ -674,3 +674,67 @@ func TestRunDoctor(t *testing.T) {
 		}
 	})
 }
+
+// TestCLIReportsSuppressedByQuiet verifies --quiet/-q suppresses human-readable
+// text output across subcommands while leaving JSON and exit codes unchanged,
+// and that -q behaves identically to --quiet.
+func TestCLIReportsSuppressedByQuiet(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping CLI quiet-mode check in -short mode")
+	}
+	repo := createCLIFixtureRepo(t)
+	ctx := context.Background()
+
+	runWith := func(flag string, args ...string) (out, err strings.Builder, code int) {
+		// args[0] is the subcommand; insert the quiet flag right after it so it's
+		// parsed by the subcommand's flagset (reorderFlagsBeforeArgs then pulls it
+		// ahead of positional args).
+		a := []string{args[0]}
+		if flag != "" {
+			a = append(a, flag)
+		}
+		a = append(a, args[1:]...)
+		code = run(ctx, a, nil, &out, &err)
+		return out, err, code
+	}
+
+	// Non-quiet text index prints human-readable output to stdout.
+	var normalOut strings.Builder
+	if code := run(ctx, []string{"index", repo, "--format", "text"}, nil, &normalOut, nil); code != 0 {
+		t.Fatalf("index(text) failed: %d", code)
+	}
+	normal := normalOut.String()
+	if normal == "" {
+		t.Fatal("expected non-empty human-readable index output (text mode)")
+	}
+
+	// --quiet (text): stdout suppressed, exit code unchanged, JSON untouched.
+	oText, _, codeText := runWith("--quiet", "index", repo, "--format", "text")
+	if codeText != 0 {
+		t.Fatalf("index(--quiet text) failed: %d", codeText)
+	}
+	if oText.String() != "" {
+		t.Fatalf("index(--quiet text) stdout should be empty, got %q", oText.String())
+	}
+	oJson, _, codeJson := runWith("--quiet", "index", repo, "--format", "json")
+	if codeJson != 0 {
+		t.Fatalf("index(--quiet json) failed: %d", codeJson)
+	}
+	if !strings.Contains(oJson.String(), "\"repo_root\"") {
+		t.Fatalf("index(--quiet json) should still emit JSON, got %q", oJson.String())
+	}
+
+	// -q shorthand identical to --quiet.
+	o2, _, code2 := runWith("-q", "index", repo, "--format", "text")
+	if codeText != code2 || oText.String() != o2.String() {
+		t.Fatalf("-q and --quiet should behave identically")
+	}
+
+	// stats/doctor/clean suppress human text in quiet mode.
+	for _, sub := range [][]string{{"stats", repo}, {"doctor", repo}, {"clean", repo}} {
+		o, _, _ := runWith("--quiet", sub...)
+		if o.String() != "" {
+			t.Fatalf("%v --quiet text stdout should be empty, got %q", sub, o.String())
+		}
+	}
+}

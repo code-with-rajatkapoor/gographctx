@@ -29,6 +29,7 @@ var Version = "0.3.0"
 type commonFlags struct {
 	configPath string
 	verbose    bool
+	quiet      bool
 	force      bool
 	workers    int
 	format     string
@@ -92,6 +93,8 @@ func registerCommonFlags(fs *flag.FlagSet, cf *commonFlags, defaultFormat string
 	cf.format = defaultFormat
 	fs.StringVar(&cf.configPath, "config", "", "path to .ggctxrc config file")
 	fs.BoolVar(&cf.verbose, "verbose", false, "enable verbose logging to stderr")
+	fs.BoolVar(&cf.quiet, "quiet", false, "suppress human-readable output; JSON/exit codes unchanged")
+	fs.BoolVar(&cf.quiet, "q", false, "shorthand for --quiet")
 	fs.BoolVar(&cf.force, "force", false, "force full re-index even if unchanged")
 	fs.IntVar(&cf.workers, "workers", 0, "override parser/resolver worker count")
 	fs.StringVar(&cf.format, "format", defaultFormat, "output format: json or text")
@@ -106,6 +109,12 @@ func validateFormat(format string) (string, error) {
 		return "", fmt.Errorf("invalid --format %q (expected json or text)", format)
 	}
 	return norm, nil
+}
+
+// suppressesText reports whether quiet mode should suppress human-readable text output.
+// JSON output and exit codes are never suppressed; only the human-readable text block is.
+func suppressesText(cf *commonFlags, normFmt string) bool {
+	return cf.quiet && normFmt != "json"
 }
 
 func loadRepoConfig(repoPath string, cf commonFlags) (config.Config, error) {
@@ -266,7 +275,13 @@ func runIndex(ctx context.Context, args []string, out io.Writer, errOut io.Write
 		return 0
 	}
 
-	_, _ = fmt.Fprint(out, res.FormatSummary())
+	if suppressesText(&cf, normFmt) {
+		if len(res.Errors) > 0 {
+			_, _ = fmt.Fprintf(errOut, "warning: %d file(s) failed to index (use --verbose for details)\n", len(res.Errors))
+		}
+	} else {
+		_, _ = fmt.Fprint(out, res.FormatSummary())
+	}
 	return 0
 }
 
@@ -348,6 +363,10 @@ func runWatch(ctx context.Context, args []string, in io.Reader, out io.Writer, e
 	watchOut := errOut
 	if noMCP {
 		watchOut = out
+	}
+	if cf.quiet {
+		// Suppress watcher update summaries entirely; OnError still reports to stderr.
+		watchOut = io.Discard
 	}
 
 	fw, err := watcher.NewFileWatcher(eng, cfg, watcher.WatchOptions{
@@ -582,9 +601,11 @@ func runQuery(ctx context.Context, args []string, out io.Writer, errOut io.Write
 		_, _ = fmt.Fprintf(out, "%s\n", respBytes)
 		return 0
 	}
-	_, _ = fmt.Fprintf(out, "[%s] %s (returned %d/%d, confidence=%s, ~%d tokens)\n",
-		parsed.Tool, parsed.Summary, parsed.Returned, parsed.Total,
-		parsed.ConfidenceSummary.OverallLabel, parsed.Metadata.EstimatedTokens)
+	if !suppressesText(&cf, normFmt) {
+		_, _ = fmt.Fprintf(out, "[%s] %s (returned %d/%d, confidence=%s, ~%d tokens)\n",
+			parsed.Tool, parsed.Summary, parsed.Returned, parsed.Total,
+			parsed.ConfidenceSummary.OverallLabel, parsed.Metadata.EstimatedTokens)
+	}
 	prettyData, _ := json.MarshalIndent(parsed.Data, "", "  ")
 	_, _ = fmt.Fprintf(out, "%s\n", prettyData)
 	return 0
@@ -654,24 +675,26 @@ func runStats(args []string, out io.Writer, errOut io.Writer) int {
 		return 0
 	}
 
-	_, _ = fmt.Fprintf(out, "GoGraphCtx Index Stats (%s)\n", absRoot)
-	_, _ = fmt.Fprintf(out, "  Snapshot : %s (load: %.1fms, wal frames: %d)\n",
-		snapPath, float64(time.Since(start).Microseconds())/1000.0, lstats.WALFramesApplied)
-	_, _ = fmt.Fprintf(out, "  Files    : %d\n", repoStats.FileCount)
-	_, _ = fmt.Fprintf(out, "  Nodes    : %d\n", repoStats.NodeCount)
-	_, _ = fmt.Fprintf(out, "  Edges    : %d (coverage: %.1f%%)\n", repoStats.EdgeCount, repoStats.ResolutionCoverage*100)
-	_, _ = fmt.Fprintf(out, "  CallSites: %d\n", repoStats.CallSiteCount)
-	if len(repoStats.NodesByLanguage) > 0 {
-		langs := make([]string, 0, len(repoStats.NodesByLanguage))
-		for l := range repoStats.NodesByLanguage {
-			langs = append(langs, l)
+	if !suppressesText(&cf, normFmt) {
+		_, _ = fmt.Fprintf(out, "GoGraphCtx Index Stats (%s)\n", absRoot)
+		_, _ = fmt.Fprintf(out, "  Snapshot : %s (load: %.1fms, wal frames: %d)\n",
+			snapPath, float64(time.Since(start).Microseconds())/1000.0, lstats.WALFramesApplied)
+		_, _ = fmt.Fprintf(out, "  Files    : %d\n", repoStats.FileCount)
+		_, _ = fmt.Fprintf(out, "  Nodes    : %d\n", repoStats.NodeCount)
+		_, _ = fmt.Fprintf(out, "  Edges    : %d (coverage: %.1f%%)\n", repoStats.EdgeCount, repoStats.ResolutionCoverage*100)
+		_, _ = fmt.Fprintf(out, "  CallSites: %d\n", repoStats.CallSiteCount)
+		if len(repoStats.NodesByLanguage) > 0 {
+			langs := make([]string, 0, len(repoStats.NodesByLanguage))
+			for l := range repoStats.NodesByLanguage {
+				langs = append(langs, l)
+			}
+			slices.Sort(langs)
+			var parts []string
+			for _, l := range langs {
+				parts = append(parts, fmt.Sprintf("%s=%d", l, repoStats.NodesByLanguage[l]))
+			}
+			_, _ = fmt.Fprintf(out, "  Languages: %s\n", strings.Join(parts, ", "))
 		}
-		slices.Sort(langs)
-		var parts []string
-		for _, l := range langs {
-			parts = append(parts, fmt.Sprintf("%s=%d", l, repoStats.NodesByLanguage[l]))
-		}
-		_, _ = fmt.Fprintf(out, "  Languages: %s\n", strings.Join(parts, ", "))
 	}
 	return 0
 }
@@ -760,8 +783,10 @@ func runExport(args []string, out io.Writer, errOut io.Writer) int {
 		})
 		return 0
 	}
-	_, _ = fmt.Fprintf(out, "Exported bundle %s (%d nodes, %d edges, manifest=%v)\n",
-		absOut, meta.NodeCount, meta.EdgeCount, meta.HasManifest)
+	if !suppressesText(&cf, normFmt) {
+		_, _ = fmt.Fprintf(out, "Exported bundle %s (%d nodes, %d edges, manifest=%v)\n",
+			absOut, meta.NodeCount, meta.EdgeCount, meta.HasManifest)
+	}
 	return 0
 }
 
@@ -822,8 +847,10 @@ func runImport(args []string, out io.Writer, errOut io.Writer) int {
 		})
 		return 0
 	}
-	_, _ = fmt.Fprintf(out, "Imported bundle %s -> %s (%d nodes, %d edges, manifest=%v)\n",
-		bundlePath, storeDir, meta.NodeCount, meta.EdgeCount, meta.HasManifest)
+	if !suppressesText(&cf, normFmt) {
+		_, _ = fmt.Fprintf(out, "Imported bundle %s -> %s (%d nodes, %d edges, manifest=%v)\n",
+			bundlePath, storeDir, meta.NodeCount, meta.EdgeCount, meta.HasManifest)
+	}
 	return 0
 }
 

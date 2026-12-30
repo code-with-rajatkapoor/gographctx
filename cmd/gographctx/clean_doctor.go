@@ -200,7 +200,7 @@ func runClean(args []string, out io.Writer, errOut io.Writer) int {
 
 	info, statErr := os.Stat(storeDir)
 	if errors.Is(statErr, os.ErrNotExist) {
-		return writeCleanReport(out, normFmt, report)
+		return writeCleanReport(out, &cf, normFmt, report)
 	}
 	if statErr != nil {
 		_, _ = fmt.Fprintf(errOut, "stat store dir %s: %v\n", storeDir, statErr)
@@ -248,26 +248,28 @@ func runClean(args []string, out io.Writer, errOut io.Writer) int {
 	}
 	report.RemovedDir = true
 
-	return writeCleanReport(out, normFmt, report)
+	return writeCleanReport(out, &cf, normFmt, report)
 }
 
-func writeCleanReport(out io.Writer, format string, report cleanReport) int {
-	if format == "json" {
+func writeCleanReport(out io.Writer, cf *commonFlags, normFmt string, report cleanReport) int {
+	if normFmt == "json" {
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(report)
 		return 0
 	}
-	if !report.Existed {
-		_, _ = fmt.Fprintf(out, "No index store found at %s (nothing to clean)\n", report.StoreDir)
-		return 0
+	if !suppressesText(cf, normFmt) {
+		if !report.Existed {
+			_, _ = fmt.Fprintf(out, "No index store found at %s (nothing to clean)\n", report.StoreDir)
+			return 0
+		}
+		if len(report.RemovedFiles) == 0 {
+			_, _ = fmt.Fprintf(out, "Removed empty store directory %s\n", report.StoreDir)
+			return 0
+		}
+		_, _ = fmt.Fprintf(out, "Cleaned %s (removed %d artifact(s): %s)\n",
+			report.StoreDir, len(report.RemovedFiles), strings.Join(report.RemovedFiles, ", "))
 	}
-	if len(report.RemovedFiles) == 0 {
-		_, _ = fmt.Fprintf(out, "Removed empty store directory %s\n", report.StoreDir)
-		return 0
-	}
-	_, _ = fmt.Fprintf(out, "Cleaned %s (removed %d artifact(s): %s)\n",
-		report.StoreDir, len(report.RemovedFiles), strings.Join(report.RemovedFiles, ", "))
 	return 0
 }
 
@@ -400,7 +402,7 @@ func runDoctor(args []string, out io.Writer, errOut io.Writer) int {
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(report)
-	} else {
+	} else if !suppressesText(&cf, normFmt) {
 		writeDoctorText(out, report)
 	}
 
