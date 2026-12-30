@@ -180,3 +180,72 @@ def emit_metric(val: str) -> str:
 		t.Fatalf("timed out waiting for watcher graceful shutdown")
 	}
 }
+
+// TestFileWatcherRenameBurstCoalescesWithoutDeadlock covers Track A (burst &
+// rename resilience): a rapid delete+create/rename burst (as during git checkout)
+// must be coalesced by the debounce and must not deadlock or spin forever.
+func TestFileWatcherRenameBurstCoalescesWithoutDeadlock(t *testing.T) {
+	root := createIncrementalRepoFixture(t)
+	cfg := config.DefaultConfig()
+	cfg.Workers = 2
+	cfg.DebounceMs = 60
+
+	eng, err := watcher.NewIncrementalEngine(context.Background(), root, cfg, pipeline.IndexOptions{})
+	if err != nil {
+		t.Fatalf("NewIncrementalEngine failed: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	notifyCh := make(chan watcher.UpdateReport, 32)
+	fw, err := watcher.NewFileWatcher(eng, cfg, watcher.WatchOptions{
+		Debounce: 60 * time.Millisecond,
+		OnUpdate: func(r watcher.UpdateReport) {
+			notifyCh <- r
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewFileWatcher failed: %v", err)
+	}
+	defer func() { _ = fw.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startErr := make(chan error, 1)
+	go func() { startErr <- fw.Start(ctx) }()
+
+	target := filepath.Join(root, "pkg", "app.py")
+	// Simulate rapid rename churn: remove + create + rename on the same file.
+	burst := []fsnotify.Event{
+		{Name: target, Op: fsnotify.Remove},
+		{Name: target, Op: fsnotify.Rename},
+		{Name: target, Op: fsnotify.Create},
+		{Name: target, Op: fsnotify.Remove},
+		{Name: target, Op: fsnotify.Create},
+		{Name: target, Op: fsnotify.Write},
+	}
+	for _, ev := range burst {
+		fw.EnqueueEvent(ev)
+	}
+
+	select {
+	case rep := <-notifyCh:
+		if rep.Error != nil {
+			t.Fatalf("unexpected update error on rename burst: %v", rep.Error)
+		}
+		if !strings.HasSuffix(rep.File, "app.py") {
+			t.Fatalf("expected app.py update, got %q", rep.File)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out: rename burst did not coalesce into an update (possible deadlock)")
+	}
+	// Clean shutdown must not error.
+	cancel()
+	select {
+	case err := <-startErr:
+		if err != nil {
+			t.Fatalf("watcher returned error on shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher did not stop cleanly after cancel")
+	}
+}

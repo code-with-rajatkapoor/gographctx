@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/roshankumar0036singh/gographctx/internal/config"
 	"github.com/roshankumar0036singh/gographctx/internal/pipeline"
@@ -126,4 +128,123 @@ func TestDiscoverFilesSymlinkHandling(t *testing.T) {
 	if followRes.Stats.MatchedFiles != 2 || followRes.Stats.SymlinksSkipped != 1 {
 		t.Fatalf("expected 2 matched files and 1 circular loop skipped, got files=%+v stats=%+v", followRes.Files, followRes.Stats)
 	}
+}
+
+func TestDiscoverFilesBrokenSymlinkSkippedGracefully(t *testing.T) {
+	root := t.TempDir()
+	realFile := filepath.Join(root, "real.go")
+	if err := os.WriteFile(realFile, []byte("package real\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	// Dangling symlink pointing to a nonexistent target.
+	dangling := filepath.Join(root, "dangling.go")
+	if err := os.Symlink(filepath.Join(root, "missing.go"), dangling); err != nil {
+		t.Skipf("symlinks not permitted in test environment: %v", err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.FollowSymlinks = true
+	res, err := pipeline.DiscoverFiles(context.Background(), root, cfg, nil)
+	if err != nil {
+		// A dangling symlink must not abort discovery; current impl skips it, so error = fail.
+		t.Fatalf("DiscoverFiles(FollowSymlinks=true) failed on broken symlink: %v", err)
+	}
+	if res.Stats.SymlinksSkipped < 1 {
+		t.Fatalf("expected at least 1 symlink skipped (dangling), got %+v", res.Stats)
+	}
+	// The dangling link must not be listed as a discovered file.
+	for _, f := range res.Files {
+		if f.RelPath == "dangling.go" {
+			t.Fatalf("dangling symlink discovered as file: %s", f.RelPath)
+		}
+	}
+	if len(res.Files) != 1 || res.Files[0].RelPath != "real.go" {
+		t.Fatalf("expected only real.go discovered, got %+v", relPaths(res.Files))
+	}
+}
+
+func TestDiscoverFilesSymlinkCycleDoesNotHang(t *testing.T) {
+	root := t.TempDir()
+	dirA := filepath.Join(root, "a")
+	dirB := filepath.Join(root, "b")
+	for _, d := range []string{dirA, dirB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dirA, "mod.go"), []byte("package a\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	// Create a cycle: b/loop -> a, and a/loop -> b (mutual), plus self-loop a/self -> a.
+	mk := func(oldname, newname string) {
+		if err := os.Symlink(oldname, newname); err != nil {
+			t.Skipf("symlinks not permitted in test environment: %v", err)
+		}
+	}
+	mk(dirA, filepath.Join(dirB, "loop"))
+	mk(dirB, filepath.Join(dirA, "loop"))
+	mk(dirA, filepath.Join(dirA, "self"))
+
+	cfg := config.DefaultConfig()
+	cfg.FollowSymlinks = true
+
+	done := make(chan struct{})
+	var res *pipeline.DiscoveryResult
+	var err error
+	go func() {
+		res, err = pipeline.DiscoverFiles(context.Background(), root, cfg, nil)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("DiscoverFiles hung on symlink cycle")
+	}
+	if err != nil {
+		t.Fatalf("DiscoverFiles failed on symlink cycle: %v", err)
+	}
+	// Must terminate and skip the cycle directories; only real .go files counted.
+	for _, f := range res.Files {
+		if !strings.HasSuffix(f.RelPath, ".go") {
+			t.Fatalf("unexpected non-go file discovered: %s", f.RelPath)
+		}
+	}
+	// The cycle symlinks should be skipped, not traversed infinitely.
+	if res.Stats.SymlinksSkipped < 3 {
+		t.Fatalf("expected >=3 cycle/self symlinks skipped, got %+v", res.Stats)
+	}
+}
+
+func TestDiscoverFilesUnreadableFileDoesNotCrash(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission semantics differ when running as root")
+	}
+	root := t.TempDir()
+	unreadable := filepath.Join(root, "secret.go")
+	if err := os.WriteFile(unreadable, []byte("package secret\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	if err := os.Chmod(unreadable, 0o000); err != nil {
+		t.Fatalf("chmod failed: %v", err)
+	}
+	defer func() { _ = os.Chmod(unreadable, 0o600) }()
+
+	cfg := config.DefaultConfig()
+	// Discovery stats files via stat (not content read), so an unreadable file
+	// should still be discovered but must not abort the scan.
+	res, err := pipeline.DiscoverFiles(context.Background(), root, cfg, nil)
+	if err != nil {
+		t.Fatalf("DiscoverFiles failed on unreadable file: %v", err)
+	}
+	if len(res.Files) != 1 || res.Files[0].RelPath != "secret.go" {
+		t.Fatalf("expected unreadable file still listed, got %+v", relPaths(res.Files))
+	}
+}
+
+func relPaths(files []pipeline.DiscoveredFile) []string {
+	out := make([]string, 0, len(files))
+	for _, f := range files {
+		out = append(out, f.RelPath)
+	}
+	return out
 }

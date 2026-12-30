@@ -674,3 +674,99 @@ func TestRunDoctor(t *testing.T) {
 		}
 	})
 }
+
+func TestCLIReportsSuppressedByQuiet(t *testing.T) {
+	t.Parallel()
+	repo := createCLIFixtureRepo(t)
+	ctx := context.Background()
+
+	t.Run("index --quiet text prints empty stdout exit 0", func(t *testing.T) {
+		var out, errOut strings.Builder
+		code := run(ctx, []string{"index", "--quiet", repo}, nil, &out, &errOut)
+		if code != 0 {
+			t.Fatalf("index --quiet exit = %d, want 0 (err=%s)", code, errOut.String())
+		}
+		if strings.TrimSpace(out.String()) != "" {
+			t.Fatalf("expected suppressed text summary on stdout, got %q", out.String())
+		}
+	})
+
+	t.Run("index -q alias suppresses text", func(t *testing.T) {
+		var out, errOut strings.Builder
+		code := run(ctx, []string{"index", "-q", repo}, nil, &out, &errOut)
+		if code != 0 {
+			t.Fatalf("index -q exit = %d, want 0 (err=%s)", code, errOut.String())
+		}
+		if strings.TrimSpace(out.String()) != "" {
+			t.Fatalf("expected suppressed text summary with -q, got %q", out.String())
+		}
+	})
+
+	t.Run("index --quiet still prints JSON", func(t *testing.T) {
+		var out, errOut strings.Builder
+		code := run(ctx, []string{"index", "--quiet", "--format", "json", repo}, nil, &out, &errOut)
+		if code != 0 {
+			t.Fatalf("index --quiet --format json exit = %d, want 0 (err=%s)", code, errOut.String())
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(out.String()), &payload); err != nil {
+			t.Fatalf("expected valid JSON on stdout with --quiet --format json: %v\n%s", err, out.String())
+		}
+		if _, ok := payload["stats"]; !ok {
+			t.Fatalf("expected stats key in JSON output, got keys %v", payload)
+		}
+	})
+
+	t.Run("stats --quiet suppresses text, keeps json", func(t *testing.T) {
+		if code := run(ctx, []string{"index", repo, "--format", "json"}, nil, &bytes.Buffer{}, &bytes.Buffer{}); code != 0 {
+			t.Fatalf("index setup failed")
+		}
+		var out, errOut strings.Builder
+		if code := run(ctx, []string{"stats", "--quiet", repo}, nil, &out, &errOut); code != 0 {
+			t.Fatalf("stats --quiet exit = %d, want 0 (err=%s)", code, errOut.String())
+		}
+		if strings.TrimSpace(out.String()) != "" {
+			t.Fatalf("expected suppressed stats text, got %q", out.String())
+		}
+		var out2, errOut2 strings.Builder
+		if code := run(ctx, []string{"stats", "--quiet", "--format", "json", repo}, nil, &out2, &errOut2); code != 0 {
+			t.Fatalf("stats --quiet --format json exit = %d, want 0 (err=%s)", code, errOut2.String())
+		}
+		if !strings.Contains(out2.String(), "graph_stats") {
+			t.Fatalf("expected graph_stats JSON with --quiet, got %q", out2.String())
+		}
+	})
+
+	t.Run("clean --quiet suppresses text", func(t *testing.T) {
+		if code := run(ctx, []string{"index", repo, "--format", "json"}, nil, &bytes.Buffer{}, &bytes.Buffer{}); code != 0 {
+			t.Fatalf("index setup failed")
+		}
+		var out, errOut strings.Builder
+		if code := run(ctx, []string{"clean", "--quiet", repo}, nil, &out, &errOut); code != 0 {
+			t.Fatalf("clean --quiet exit = %d, want 0 (err=%s)", code, errOut.String())
+		}
+		if strings.TrimSpace(out.String()) != "" {
+			t.Fatalf("expected suppressed clean text, got %q", out.String())
+		}
+	})
+
+	t.Run("doctor --quiet suppresses text but keeps json", func(t *testing.T) {
+		if code := run(ctx, []string{"index", repo, "--format", "json"}, nil, &bytes.Buffer{}, &bytes.Buffer{}); code != 0 {
+			t.Fatalf("index setup failed")
+		}
+		var out, errOut strings.Builder
+		if code := run(ctx, []string{"doctor", "--quiet", repo}, nil, &out, &errOut); code != 0 {
+			t.Fatalf("doctor --quiet exit = %d, want 0 (err=%s)", code, errOut.String())
+		}
+		if strings.TrimSpace(out.String()) != "" {
+			t.Fatalf("expected suppressed doctor text, got %q", out.String())
+		}
+		var out2, errOut2 strings.Builder
+		if code := run(ctx, []string{"doctor", "--quiet", "--format", "json", repo}, nil, &out2, &errOut2); code != 0 {
+			t.Fatalf("doctor --quiet --format json exit = %d, want 0 (err=%s)", code, errOut2.String())
+		}
+		if !strings.Contains(out2.String(), "healthy") {
+			t.Fatalf("expected healthy JSON with --quiet, got %q", out2.String())
+		}
+	})
+}
